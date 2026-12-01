@@ -18,6 +18,7 @@ test("lead images accept png, jpeg, and webp and reject other bytes", () => {
     "image/webp"
   );
   assert.equal(sniffLeadImage(bytes(0x47, 0x49, 0x46, 0x38)), null);
+  assert.equal(sniffLeadImage(bytes(0x25, 0x50, 0x44, 0x46, 0x2d)), null);
   assert.equal(leadIdFromImagesPath("/api/assistant/leads/11111111-1111-4111-8111-111111111111/images"), "11111111-1111-4111-8111-111111111111");
   assert.equal(leadIdFromImagesPath("/api/assistant/leads/nope/images"), null);
   const png = Buffer.from(bytes(0x89, 0x50, 0x4e, 0x47, 0, 0, 0, 0, 0, 0, 0, 0)).toString("base64");

@@ -22,6 +22,7 @@ import {
   useToast,
 } from '@/components/crm/kit';
 import { deliveryWarning } from '@/lib/crm/delivery';
+import { auditAttachmentFilename } from '@/lib/crm/lead-files';
 import { renderNoteMarkdown } from '@/lib/crm/note-markdown';
 import { notesForSection, outreachDraft } from '@/lib/crm/note-sections';
 
@@ -158,8 +159,10 @@ export default function LeadDetailPage({ params }: { params: Promise<{ id: strin
   const [reviewComment, setReviewComment] = useState('');
   const [savingReview, setSavingReview] = useState(false);
   const [images, setImages] = useState<LeadImage[]>([]);
+  const [pdfs, setPdfs] = useState<LeadImage[]>([]);
   const [viewImage, setViewImage] = useState<string | null>(null);
   const [uploadingImage, setUploadingImage] = useState(false);
+  const [uploadingPdf, setUploadingPdf] = useState(false);
 
   const openSend = async (sendId: string) => {
     try {
@@ -175,9 +178,14 @@ export default function LeadDetailPage({ params }: { params: Promise<{ id: strin
       const next = await api<Detail>(`/api/crm/leads/${id}`);
       setDetail(next);
       setReviewComment(next.lead.review_comment || '');
-      const imageRes = await fetch(`/api/crm/leads/${id}/images`);
+      const [imageRes, fileRes] = await Promise.all([
+        fetch(`/api/crm/leads/${id}/images`),
+        fetch(`/api/crm/leads/${id}/files`),
+      ]);
       const imageData = (await imageRes.json().catch(() => ({ images: [] }))) as { images?: LeadImage[] };
+      const fileData = (await fileRes.json().catch(() => ({ files: [] }))) as { files?: LeadImage[] };
       setImages(imageRes.ok ? imageData.images || [] : []);
+      setPdfs(fileRes.ok ? fileData.files || [] : []);
     } catch (e) {
       show(e instanceof Error ? e.message : 'Failed to load lead', 'err');
     }
@@ -243,6 +251,26 @@ export default function LeadDetailPage({ params }: { params: Promise<{ id: strin
       show(e instanceof Error ? e.message : 'Upload failed', 'err');
     } finally {
       setUploadingImage(false);
+    }
+  };
+
+  const uploadPdf = async (file: File | undefined) => {
+    if (!file) return;
+    setUploadingPdf(true);
+    try {
+      const body = new FormData();
+      body.append('file', file);
+      const res = await fetch(`/api/crm/leads/${id}/files`, { method: 'POST', body });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) throw new Error(data.error || 'Upload failed');
+      show('Audit PDF added');
+      const fileRes = await fetch(`/api/crm/leads/${id}/files`);
+      const fileData = (await fileRes.json().catch(() => ({ files: [] }))) as { files?: LeadImage[] };
+      setPdfs(fileData.files || []);
+    } catch (e) {
+      show(e instanceof Error ? e.message : 'Upload failed', 'err');
+    } finally {
+      setUploadingPdf(false);
     }
   };
 
@@ -433,6 +461,58 @@ export default function LeadDetailPage({ params }: { params: Promise<{ id: strin
                     className="w-full h-full object-cover"
                   />
                 </button>
+              ))}
+            </div>
+          )}
+        </section>
+        <section className="mb-8">
+          <div className="flex items-center justify-between gap-3 mb-3">
+            <h2 className="text-[13px] font-semibold text-zinc-300">Audit one-pager</h2>
+            <label className="text-xs text-zinc-400 hover:text-white cursor-pointer">
+              {uploadingPdf ? 'Uploading…' : 'Upload PDF'}
+              <input
+                type="file"
+                accept="application/pdf,.pdf"
+                className="hidden"
+                disabled={uploadingPdf}
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = '';
+                  uploadPdf(file);
+                }}
+              />
+            </label>
+          </div>
+          {pdfs.length === 0 ? (
+            <p className="text-[13px] text-zinc-600">No audit PDF yet. PDF only, up to 4 MB.</p>
+          ) : (
+            <div className="flex flex-col gap-2">
+              {pdfs.map((file, index) => (
+                <div key={file.id} className="flex flex-wrap items-baseline justify-between gap-3 text-[13px]">
+                  <span className="text-zinc-300">
+                    {file.filename || 'Audit PDF'}
+                    <span className="text-zinc-600"> · {formatFileSize(file.byte_size)}</span>
+                    {index === 0 ? <span className="text-zinc-500"> · composer attaches this one</span> : null}
+                  </span>
+                  <span className="flex gap-4">
+                    <a
+                      href={`/api/crm/leads/${id}/files/${file.id}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-zinc-400 hover:text-white underline underline-offset-2"
+                    >
+                      View
+                    </a>
+                    <a
+                      href={`/api/crm/leads/${id}/files/${file.id}?download=1`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-zinc-400 hover:text-white underline underline-offset-2"
+                    >
+                      Download
+                    </a>
+                  </span>
+                </div>
               ))}
             </div>
           )}
@@ -878,6 +958,8 @@ export default function LeadDetailPage({ params }: { params: Promise<{ id: strin
           leadId={id}
           leadEmail={lead.email}
           emailStatus={lead.email_status}
+          hasAuditPdf={pdfs.length > 0}
+          attachmentName={auditAttachmentFilename(lead.company)}
           outreach={outreachDraft(outreachNotes[outreachNotes.length - 1] || null)}
           deliveryWarningText={delivery ? deliveryWarning(delivery) : null}
           onClose={() => setShowCompose(false)}
@@ -970,10 +1052,18 @@ function Glance({ label, children }: { label: string; children: React.ReactNode 
   );
 }
 
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 function ComposeModal({
   leadId,
   leadEmail,
   emailStatus,
+  hasAuditPdf,
+  attachmentName,
   outreach,
   deliveryWarningText,
   onClose,
@@ -982,6 +1072,8 @@ function ComposeModal({
   leadId: string;
   leadEmail: string;
   emailStatus: string;
+  hasAuditPdf: boolean;
+  attachmentName: string;
   outreach: { subject: string; body: string } | null;
   deliveryWarningText: string | null;
   onClose: () => void;
@@ -989,6 +1081,7 @@ function ComposeModal({
 }) {
   const [subject, setSubject] = useState('');
   const [bodyMd, setBodyMd] = useState('');
+  const [attachAudit, setAttachAudit] = useState(hasAuditPdf);
   const [busy, setBusy] = useState(false);
 
   const useOutreach = () => {
@@ -1000,16 +1093,27 @@ function ComposeModal({
   const send = async () => {
     setBusy(true);
     try {
-      const res = await api<{ result: { status: string; error?: string } }>(
-        `/api/crm/leads/${leadId}/email`,
-        { method: 'POST', body: JSON.stringify({ subject, body_md: bodyMd }) }
-      );
+      const res = await api<{
+        result: { status: string; error?: string; attachmentFilename?: string; attachmentWouldHaveBeenIncluded?: boolean };
+      }>(`/api/crm/leads/${leadId}/email`, {
+        method: 'POST',
+        body: JSON.stringify({
+          subject,
+          body_md: bodyMd,
+          ...(attachAudit ? { attach_audit: true } : {}),
+        }),
+      });
       const s = res.result.status;
+      const attached = res.result.attachmentFilename;
       onDone(
         s === 'sent'
-          ? `Email sent to ${leadEmail}`
-          :         s === 'simulated'
-            ? 'Not delivered. Safe mode or a missing Resend key logged this as a simulation.'
+          ? attached
+            ? `Email sent to ${leadEmail} with ${attached}`
+            : `Email sent to ${leadEmail}`
+          : s === 'simulated'
+            ? res.result.attachmentWouldHaveBeenIncluded
+              ? `Not delivered. Safe mode logged this as a simulation. Attachment would have been included: ${attached}`
+              : 'Not delivered. Safe mode or a missing Resend key logged this as a simulation.'
             : s === 'suppressed'
               ? 'Suppressed — this lead is not emailable'
               : `Send ${s}`,
@@ -1041,6 +1145,23 @@ function ComposeModal({
         <Field label="Body">
           <TextArea rows={10} value={bodyMd} onChange={(e) => setBodyMd(e.target.value)} />
         </Field>
+        <label className="flex items-start gap-3 text-sm text-zinc-300">
+          <input
+            type="checkbox"
+            className="mt-1"
+            checked={attachAudit}
+            disabled={!hasAuditPdf}
+            onChange={(e) => setAttachAudit(e.target.checked)}
+          />
+          <span>
+            Attach audit one-pager
+            <span className="block text-xs text-zinc-500 mt-1">
+              {hasAuditPdf
+                ? `The newest PDF on this lead, named ${attachmentName}.`
+                : 'No PDF on this lead yet.'}
+            </span>
+          </span>
+        </label>
         <p className="text-xs text-zinc-600 leading-relaxed">
           Markdown. Merge tags like {'{{first_name}}'} render at send. Goes through the normal
           engine — suppression and safe mode apply, and the send lands on the timeline with an

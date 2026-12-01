@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { authenticateSession, unauthorizedResponse } from "@/lib/api/auth";
-import { MAX_LEAD_IMAGE_BYTES, safeImageFilename } from "@/lib/crm/lead-images";
+import { LEAD_IMAGE_CONTENT_TYPES, MAX_LEAD_IMAGE_BYTES, safeImageFilename } from "@/lib/crm/lead-images";
 import { storeLeadImage } from "@/lib/crm/lead-image-store";
 import { createAdminClient } from "@/lib/supabase/server";
 
@@ -13,6 +13,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     .from("lead_images")
     .select("id, content_type, byte_size, filename, created_by, created_at")
     .eq("lead_id", id)
+    .in("content_type", [...LEAD_IMAGE_CONTENT_TYPES])
     .order("created_at", { ascending: false });
   if (error) return NextResponse.json({ error: error.message }, { status: 500 });
   return NextResponse.json({ images: data || [] });

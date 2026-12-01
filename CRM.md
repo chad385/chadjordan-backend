@@ -88,6 +88,7 @@ in `custom` so a replay produces stable state.
 | `POST /api/crm/capture` | Trusted lead intake: upsert by email, activities, triggers. Body: `{email, name?, phone?, company?, source?, page?, form?, message?, tags?, interested_offers?, custom?}`. `workflow_id` is ignored. `interested_offers` accepts UUIDs only. Honeypot: include a `website` field to get silently dropped. Each capture key is limited to 30 calls per 15 minutes, and each IP to 60. Public website forms must pass through the frontend `/api/leads` allowlist rather than exposing this trusted payload surface. |
 | `GET/POST /api/crm/leads`, `GET/PATCH/DELETE /api/crm/leads/:id` | CRUD + search (`?q=&status=&tag=&page=`). PATCH diffs fire tag/status triggers. DELETE is the GDPR hard-delete. |
 | `POST /api/crm/leads/:id/notes` · `POST /api/crm/leads/:id/enroll` | Timeline note · enroll into a workflow. |
+| `POST /api/crm/leads/:id/email` | One-off email. `{subject, body_md, preheader?, attach_audit?}`. `attach_audit: true` attaches that lead's newest stored PDF. The server reads it from storage. A URL, a path, or file bytes on this request are rejected. |
 | `POST /api/crm/leads/import` | Bulk upsert (≤500 rows/call). `fire_triggers` defaults FALSE so imports don't get welcome emails. |
 | `GET/POST/PATCH/DELETE /api/crm/tags` · `/api/crm/fields` | Tag registry + custom field definitions. |
 | `GET/POST/PATCH /api/crm/pipelines` · `POST/PATCH/DELETE /api/crm/pipelines/stages` | Pipelines + stages. |
@@ -128,6 +129,24 @@ Merge tags in subjects/bodies: `{{first_name|there}}`, `{{last_name}}`,
 `{{full_name}}`, `{{email}}`, `{{phone}}`, `{{company}}`, `{{custom.<key>}}`,
 `{{unsubscribe_url}}`. A markdown paragraph containing only a link renders as a
 button. Unsubscribe footer is appended automatically — don't write your own.
+
+## Audit one-pager
+
+A lead can hold a client-facing PDF in the private `lead-stills` bucket (same table as stills, `content_type = application/pdf`). The lead page lists it with **View** and **Download**. Those links stay on the session and redirect to a signed URL that lasts 15 minutes. The storage key is not sent to the browser.
+
+Upload from the lead page (**Upload PDF**, 4 MB) or from the assistant: `POST /api/assistant/leads/{id}/files`. See `docs/assistant-api.md`. A lead can hold 8 PDFs. The email composer attaches the newest one.
+
+In **Send email**, **Attach audit one-pager** is on when the lead has a PDF. The checkbox sends `attach_audit: true` and nothing else about the file. Resend receives `attachments[].content` as base64 and `attachments[].filename` as `<Firm>-brand-audit.pdf` (`North Ledger` becomes `North-Ledger-brand-audit.pdf`). A missing company becomes `Client-brand-audit.pdf`. Workflow sends are unchanged and do not attach the PDF.
+
+Safe mode, or a missing `RESEND_API_KEY`, does not call Resend. The timeline row is still `Simulated (safe mode): …`, and its body says the attachment would have been included. The activity `data` has `attachment_filename` and `attachment_would_have_been_included: true`. A real send logs `attachment_filename` and `attachment_included: true` on the same email activity.
+
+### Migration Chad runs before using PDFs
+
+Run `supabase/migrations/006_lead_audit_pdf.sql` in the Supabase SQL editor after migration 005. It is safe to run more than once. It does not add a table. It adds `application/pdf` when `lead-stills.allowed_mime_types` is already set, and it raises `file_size_limit` when that cap is under 4 MB. A bucket created only by migration 004 has both columns null, so the update changes no rows and PDF upload already works. Run it anyway so a later allow-list still includes the PDF.
+
+### Worker and Resend limits
+
+A 4 MB PDF is about 5.4 MB of base64. Cloudflare Workers allow a 100 MB request body on Free and Pro zones (200 MB on Business). The assistant upload cap is 6 MB of JSON, which fits that PDF. Isolate memory is 128 MB. The send path holds the file bytes, the base64 string, and the JSON body at once, on the order of 15 MB, so this size is inside the limit. Opening the PDF does not proxy the bytes through the Worker: the browser follows the signed URL. Resend allows 40 MB of attachments per email after base64. The payload uses `content`, never `path`, so Resend does not fetch a URL. Do not raise the 4 MB cap without rechecking Worker memory. Base64 keeps more than one copy of the file.
 
 ## Funnel analytics (any funnel → /crm/funnel)
 

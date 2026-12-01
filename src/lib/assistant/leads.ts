@@ -4,6 +4,8 @@ import { upsertLead } from "@/lib/crm/leads";
 import type { AssistantContext, AssistantOutcome } from "./handle";
 import { decodeBase64Image, leadIdFromImagesPath, safeImageFilename, sniffLeadImage } from "@/lib/crm/lead-images";
 import { storeLeadImage } from "@/lib/crm/lead-image-store";
+import { storeLeadPdf } from "@/lib/crm/lead-file-store";
+import { leadIdFromFilesPath, sniffLeadPdf } from "@/lib/crm/lead-files";
 import { escapeIlike, listLeadMatches, pickLeadMatch, type LeadCandidate } from "./leads-match";
 import { leadIdFromNotesPath, parseResearchNote, researchActivity, type ResearchNote } from "./research-note";
 import { organizationalDomains, parseJsonObject, parseLeadRequest, parseLookupRequest, websiteHost } from "./validate";
@@ -271,6 +273,53 @@ export async function addAssistantLeadImage(ctx: AssistantContext): Promise<Assi
   } catch (err) {
     const message = err instanceof Error ? err.message : "Image upload failed";
     return fail(/not ready|bucket/i.test(message) ? 503 : 400, message);
+  }
+}
+
+export async function addAssistantLeadFile(ctx: AssistantContext): Promise<AssistantOutcome> {
+  const leadId = leadIdFromFilesPath(new URL(ctx.requestUrl).pathname);
+  if (!leadId) return fail(404, "Lead not found");
+  const parsedJson = parseJsonObject(ctx.bodyText);
+  if (!parsedJson.ok) return fail(400, parsedJson.error);
+  const body = parsedJson.value;
+  const extra = Object.keys(body).filter((key) => !["data_base64", "filename"].includes(key));
+  if (extra.length > 0) return fail(400, `Unknown fields: ${extra.join(", ")}`);
+  if (typeof body.data_base64 !== "string") return fail(400, "data_base64 is required");
+  const bytes = decodeBase64Image(body.data_base64);
+  if (!bytes || sniffLeadPdf(bytes) !== "application/pdf") return fail(400, "Upload a PDF up to 4 MB");
+
+  const { data: lead, error } = await ctx.supabase.from("leads").select("id").eq("id", leadId).maybeSingle();
+  if (error) return fail(500, error.message);
+  if (!lead) return fail(404, "Lead not found");
+
+  try {
+    const file = await storeLeadPdf(ctx.supabase, {
+      leadId,
+      bytes,
+      filename: safeImageFilename(body.filename),
+      createdBy: "assistant",
+    });
+    return {
+      response: NextResponse.json(
+        {
+          file_id: file.id,
+          lead_id: leadId,
+          content_type: file.content_type,
+          byte_size: file.byte_size,
+          filename: file.filename,
+          workflow_started: false,
+          deal_created: false,
+          email_sent: false,
+        },
+        { status: 201 }
+      ),
+      targetTable: "lead_images",
+      targetId: file.id,
+      metadata: { lead_id: leadId, byte_size: file.byte_size, content_type: file.content_type },
+    };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "PDF upload failed";
+    return fail(/not ready|bucket|migration/i.test(message) ? 503 : 400, message);
   }
 }
 

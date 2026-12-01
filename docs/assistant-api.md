@@ -1,6 +1,6 @@
 # Assistant API
 
-A separate machine API for Chad's team assistants. It can save a brand-context draft, generate an image, add a CRM lead, and attach a research note to a lead. It cannot publish, schedule, change publish mode, open a deal, start a workflow, or send email.
+A separate machine API for Chad's team assistants. It can save a brand-context draft, generate an image, add a CRM lead, attach a research note, and attach a still or a PDF to a lead. It cannot publish, schedule, change publish mode, open a deal, start a workflow, or send email.
 
 The master key (`API_SECRET_KEY`) is not accepted. If `ASSISTANT_API_KEY` or `ASSISTANT_HMAC_SECRET` is unset, or if either value repeats the master key or master signing secret, every route returns **503** and does no work.
 
@@ -259,6 +259,42 @@ Response `201`:
 ```
 
 Unknown lead ids return **404**. A missing `lead-stills` bucket returns **503**.
+
+PDF one-pagers use `POST /api/assistant/leads/{id}/files`, not this route.
+
+### `POST /api/assistant/leads/{id}/files`
+
+Attaches a PDF to a lead. Same key, HMAC, audit row, and per-key rate limit as the notes route. The JSON body may be up to 6 MB so a 4 MB PDF fits after base64. `application/pdf` only, and the file must start with `%PDF-`. It is stored in the private `lead-stills` bucket, in the same `lead_images` table as stills, and appears on the lead page. View and download go through a short-lived signed URL. This call does not send email, start a workflow, or open a deal.
+
+The newest PDF on the lead is the one the email composer attaches when **Attach audit one-pager** is checked. The recipient sees `<Firm>-brand-audit.pdf`, from the lead's company. A lead may hold up to 8 PDFs.
+
+Sign the path `/api/assistant/leads/{id}/files` and the JSON body.
+
+```json
+{
+  "filename": "north-ledger-audit.pdf",
+  "data_base64": "<base64 of the PDF bytes>"
+}
+```
+
+Response `201`:
+
+```json
+{
+  "file_id": "uuid",
+  "lead_id": "uuid",
+  "content_type": "application/pdf",
+  "byte_size": 180000,
+  "filename": "north-ledger-audit.pdf",
+  "workflow_started": false,
+  "deal_created": false,
+  "email_sent": false
+}
+```
+
+Unknown lead ids return **404**. A missing `lead-stills` bucket returns **503**. If the bucket has a mime allow-list that omits `application/pdf`, run `supabase/migrations/006_lead_audit_pdf.sql` in the Supabase SQL editor and retry.
+
+A 4 MB PDF is about 5.4 MB of base64. That fits the 6 MB body cap and Cloudflare's 100 MB request-body limit on Free and Pro zones. The Worker holds the JSON body, the decoded bytes, and the base64 string together, on the order of 15 MB, under the 128 MB isolate memory limit. Do not raise the 4 MB cap without rechecking that memory limit. Resend's own cap is 40 MB of attachments per email after base64, which this size is under. Sending the email reads the file on the server. This upload does not send it.
 
 ## Signing example
 
