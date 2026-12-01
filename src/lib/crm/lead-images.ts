@@ -2,7 +2,9 @@ export const LEAD_STILLS_BUCKET = "lead-stills";
 export const MAX_LEAD_IMAGE_BYTES = 4 * 1024 * 1024;
 export const MAX_LEAD_IMAGES = 24;
 
-export type LeadImageType = "image/png" | "image/jpeg" | "image/webp";
+export const LEAD_IMAGE_CONTENT_TYPES = ["image/png", "image/jpeg", "image/webp"] as const;
+
+export type LeadImageType = (typeof LEAD_IMAGE_CONTENT_TYPES)[number];
 
 export function sniffLeadImage(bytes: Uint8Array): LeadImageType | null {
   if (bytes.length < 12 || bytes.length > MAX_LEAD_IMAGE_BYTES) return null;

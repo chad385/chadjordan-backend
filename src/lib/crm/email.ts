@@ -2,6 +2,7 @@ import { renderMergeTags, unsubscribeOneClickUrl, unsubscribeUrl } from "./merge
 import { renderEmailHtml } from "./markdown";
 import { logActivity } from "./activity";
 import { ALERT_FROM_EMAIL, getCrmSettings } from "./settings";
+import { emailSendActivity, resendAttachments, type CrmEmailAttachment } from "./lead-files";
 import type { AdminClient, CrmSettings, Lead } from "./types";
 
 export interface SendEmailInput {
@@ -16,12 +17,16 @@ export interface SendEmailInput {
   actor?: string;
   /** A/B subject variant used for this send (only set while a test is live) */
   variant?: "a" | "b" | null;
+  /** PDF already read from this lead's private storage. Never a client URL. */
+  attachment?: CrmEmailAttachment | null;
 }
 
 export interface SendEmailResult {
   status: "sent" | "simulated" | "suppressed" | "failed";
   sendId?: string;
   error?: string;
+  attachmentFilename?: string;
+  attachmentWouldHaveBeenIncluded?: boolean;
 }
 
 /**
@@ -75,6 +80,18 @@ export async function sendCrmEmail(
     unsubscribeUrl: unsub,
   });
 
+  let attachments: ReturnType<typeof resendAttachments>;
+  try {
+    attachments = resendAttachments(input.attachment);
+  } catch (e) {
+    const errMsg = e instanceof Error ? e.message : "Attachment was rejected";
+    await supabase
+      .from("email_sends")
+      .insert({ ...baseRow, subject, status: "failed", body_html: html, error_message: errMsg });
+    return { status: "failed", error: errMsg };
+  }
+  const attachmentFilename = attachments?.[0]?.filename;
+
   const apiKey = process.env.RESEND_API_KEY;
   const safeMode = cfg.safe_mode || !apiKey;
 
@@ -84,14 +101,27 @@ export async function sendCrmEmail(
       .insert({ ...baseRow, subject, status: "simulated", body_html: html, sent_at: new Date().toISOString() })
       .select("id")
       .single();
+    const activity = emailSendActivity({
+      subject,
+      simulated: true,
+      sendId: data?.id,
+      workflowId: input.workflowId,
+      attachmentFilename,
+    });
     await logActivity(supabase, {
       lead_id: lead.id,
       activity_type: "email_sent",
-      title: `Simulated (safe mode): ${subject}`,
-      data: { send_id: data?.id, workflow_id: input.workflowId, simulated: true },
+      title: activity.title,
+      body: activity.body,
+      data: activity.data,
       actor: input.actor ?? "system",
     });
-    return { status: "simulated", sendId: data?.id };
+    return {
+      status: "simulated",
+      sendId: data?.id,
+      attachmentFilename,
+      attachmentWouldHaveBeenIncluded: Boolean(attachmentFilename),
+    };
   }
 
   try {
@@ -111,6 +141,7 @@ export async function sendCrmEmail(
           "List-Unsubscribe": `<${oneClick}>`,
           "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
         },
+        ...(attachments ? { attachments } : {}),
       }),
     });
 
@@ -137,14 +168,23 @@ export async function sendCrmEmail(
       .select("id")
       .single();
 
+    const activity = emailSendActivity({
+      subject,
+      simulated: false,
+      sendId: data?.id,
+      workflowId: input.workflowId,
+      resendId: payload.id,
+      attachmentFilename,
+    });
     await logActivity(supabase, {
       lead_id: lead.id,
       activity_type: "email_sent",
-      title: `Email sent: ${subject}`,
-      data: { send_id: data?.id, resend_id: payload.id, workflow_id: input.workflowId },
+      title: activity.title,
+      body: activity.body,
+      data: activity.data,
       actor: input.actor ?? "system",
     });
-    return { status: "sent", sendId: data?.id };
+    return { status: "sent", sendId: data?.id, attachmentFilename };
   } catch (e) {
     const errMsg = e instanceof Error ? e.message : "Unknown send error";
     await supabase

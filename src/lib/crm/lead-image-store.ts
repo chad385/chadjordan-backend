@@ -1,5 +1,6 @@
 import type { AdminClient } from "@/lib/crm/types";
 import {
+  LEAD_IMAGE_CONTENT_TYPES,
   LEAD_STILLS_BUCKET,
   MAX_LEAD_IMAGES,
   leadImageExtension,
@@ -27,7 +28,8 @@ export async function storeLeadImage(
   const { count, error: countError } = await supabase
     .from("lead_images")
     .select("id", { count: "exact", head: true })
-    .eq("lead_id", input.leadId);
+    .eq("lead_id", input.leadId)
+    .in("content_type", [...LEAD_IMAGE_CONTENT_TYPES]);
   if (countError) throw new Error(countError.message);
   if ((count || 0) >= MAX_LEAD_IMAGES) {
     throw new Error(`This lead already has ${MAX_LEAD_IMAGES} images`);
