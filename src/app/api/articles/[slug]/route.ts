@@ -1,4 +1,5 @@
 import { verifyPublicationImage } from "@/lib/media/publication";
+import { ensurePublicationHero, publicationHeroFailureMessage } from "@/lib/content/ensure-hero";
 /**
  * GET /api/articles/[slug] — Fetch a single article
  * PATCH /api/articles/[slug] — Update an article
@@ -44,20 +45,41 @@ export async function PATCH(
   const supabase = createAdminClient();
 
   // Separate SEO fields from content fields
-  const { seo, ...contentFields } = body;
+  const { seo: seoInput, ...contentFields } = body;
+  let seo = seoInput;
 
   if (contentFields.status === "published") {
-    const { data: current } = await supabase.from("content_objects").select("featured_image_url, seo_meta_id").eq("slug", slug).single();
+    const { data: current } = await supabase
+      .from("content_objects")
+      .select("id, slug, title, excerpt, body, featured_image_url, seo_meta_id")
+      .eq("slug", slug)
+      .single();
     if (!current) return NextResponse.json({ error: "Article not found" }, { status: 404 });
     try {
-      await verifyPublicationImage(supabase, contentFields.featured_image_url !== undefined ? contentFields.featured_image_url : current.featured_image_url, request.nextUrl.origin);
-      const { data: currentSeo } = current.seo_meta_id
-        ? await supabase.from("seo_meta").select("og_image_url").eq("id", current.seo_meta_id).single()
-        : { data: null };
-      const og = seo?.og_image_url !== undefined ? seo.og_image_url : currentSeo?.og_image_url;
-      if (og) await verifyPublicationImage(supabase, og, request.nextUrl.origin);
+      const hero = await ensurePublicationHero({
+        supabase,
+        origin: request.nextUrl.origin,
+        article: {
+          id: current.id,
+          slug: current.slug,
+          title: typeof contentFields.title === "string" ? contentFields.title : current.title,
+          excerpt: contentFields.excerpt !== undefined ? contentFields.excerpt as string | null : current.excerpt,
+          body: contentFields.body !== undefined ? contentFields.body as string | null : current.body,
+          featured_image_url: contentFields.featured_image_url !== undefined
+            ? contentFields.featured_image_url as string | null
+            : current.featured_image_url,
+          seo_meta_id: current.seo_meta_id,
+          ...(seo && Object.prototype.hasOwnProperty.call(seo, "og_image_url")
+            ? { og_image_url: seo.og_image_url as string | null }
+            : {}),
+        },
+      });
+      contentFields.featured_image_url = hero.featured_image_url;
+      seo = { ...(seo ?? {}), og_image_url: hero.og_image_url };
+      await verifyPublicationImage(supabase, hero.featured_image_url, request.nextUrl.origin);
+      await verifyPublicationImage(supabase, hero.og_image_url, request.nextUrl.origin);
     } catch (error) {
-      return NextResponse.json({ error: error instanceof Error ? error.message : "Image validation failed" }, { status: 409 });
+      return NextResponse.json({ error: publicationHeroFailureMessage(error) }, { status: 409 });
     }
   }
 

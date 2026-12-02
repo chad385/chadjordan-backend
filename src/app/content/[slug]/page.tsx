@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { RichEditor } from '@/components/rich-editor';
 import { ASSISTANT_AUTHOR_NAME } from '@/lib/assistant/constants';
@@ -57,8 +57,11 @@ export default function ArticleEditorPage() {
   const [loading, setLoading] = useState(true);
   const [editing, setEditing] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [publishing, setPublishing] = useState(false);
+  const publishingRef = useRef(false);
+  const [publishError, setPublishError] = useState<string | null>(null);
   const [showMeta, setShowMeta] = useState(false);
-  const [toast, setToast] = useState<{ message: string; type: 'success' | 'info'; link?: string; exiting?: boolean } | null>(null);
+  const [toast, setToast] = useState<{ message: string; type: 'success' | 'info' | 'error'; link?: string; exiting?: boolean } | null>(null);
 
   // Edit state
   const [editTitle, setEditTitle] = useState('');
@@ -125,7 +128,7 @@ export default function ArticleEditorPage() {
     setSaving(false);
   };
 
-  const showToast = (message: string, type: 'success' | 'info', link?: string) => {
+  const showToast = (message: string, type: 'success' | 'info' | 'error', link?: string) => {
     setToast({ message, type, link });
     setTimeout(() => {
       setToast((prev) => prev ? { ...prev, exiting: true } : null);
@@ -134,17 +137,32 @@ export default function ArticleEditorPage() {
   };
 
   const updateStatus = async (newStatus: 'draft' | 'published' | 'archived') => {
-    if (!article) return;
+    if (!article || publishingRef.current) return;
     setShowMeta(false);
     setEditing(false);
-    const res = await fetch(`/api/articles/${slug}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ status: newStatus }),
-    });
-    if (res.ok) {
-      const updated = await res.json();
-      setArticle(updated);
+    setPublishError(null);
+    if (newStatus === 'published') {
+      publishingRef.current = true;
+      setPublishing(true);
+    }
+    try {
+      const res = await fetch(`/api/articles/${slug}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: newStatus }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data || data.error) {
+        const message = data && typeof data.error === 'string' && data.error
+          ? data.error
+          : newStatus === 'published'
+            ? 'Publish failed. The article was not published.'
+            : 'Could not update the article';
+        setPublishError(message);
+        showToast(message, 'error');
+        return;
+      }
+      setArticle(data);
       if (newStatus === 'published') {
         showToast(
           'Article published — now live on your Digital Home',
@@ -156,6 +174,15 @@ export default function ArticleEditorPage() {
       } else if (newStatus === 'archived') {
         showToast('Article archived', 'info');
       }
+    } catch {
+      const message = newStatus === 'published'
+        ? 'Publish failed. The article was not published.'
+        : 'Could not update the article';
+      setPublishError(message);
+      showToast(message, 'error');
+    } finally {
+      publishingRef.current = false;
+      setPublishing(false);
     }
   };
 
@@ -187,9 +214,11 @@ export default function ArticleEditorPage() {
           <div className={`px-6 py-3 rounded-lg border flex items-center gap-4 ${
             toast.type === 'success'
               ? 'border-green-500/30 bg-green-500/10 text-green-400'
-              : 'border-minimal-border bg-minimal-row text-minimal-muted'
+              : toast.type === 'error'
+                ? 'border-red-500/30 bg-red-500/10 text-red-400'
+                : 'border-minimal-border bg-minimal-row text-minimal-muted'
           }`}>
-            <div className={`w-1.5 h-1.5 rounded-full ${toast.type === 'success' ? 'bg-green-500' : 'bg-minimal-muted'}`} />
+            <div className={`w-1.5 h-1.5 rounded-full ${toast.type === 'success' ? 'bg-green-500' : toast.type === 'error' ? 'bg-red-400' : 'bg-minimal-muted'}`} />
             <span className="text-xs font-medium">{toast.message}</span>
             {toast.link && (
               <a
@@ -265,9 +294,10 @@ export default function ArticleEditorPage() {
               {article.status === 'draft' && (
                 <button
                   onClick={() => updateStatus('published')}
-                  className="text-[13px] font-medium bg-white text-black px-4 py-1.5 rounded-lg"
+                  disabled={publishing}
+                  className="text-[13px] font-medium bg-white text-black px-4 py-1.5 rounded-lg disabled:opacity-40"
                 >
-                  Publish
+                  {publishing ? (article.featured_image_url ? 'Publishing…' : 'Generating image…') : 'Publish'}
                 </button>
               )}
               {article.status === 'published' && (
@@ -300,6 +330,12 @@ export default function ArticleEditorPage() {
           )}
         </div>
       </header>
+
+      {publishError && (
+        <div className="px-12 py-3 border-b border-red-500/30 bg-red-500/10 text-red-400 text-xs" role="alert">
+          {publishError}
+        </div>
+      )}
 
       {/* Main Content */}
       <div className="flex-1 overflow-y-auto fade-in">

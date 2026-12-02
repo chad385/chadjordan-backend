@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { authenticateSessionOrApiKey, unauthorizedResponse } from "@/lib/api/auth";
+import { ensurePublicationHero, publicationHeroFailureMessage } from "@/lib/content/ensure-hero";
 import { createAdminClient } from "@/lib/supabase/server";
 
 type RouteContext = { params: Promise<{ id: string }> };
@@ -90,7 +91,7 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
     if (current.content_object_id && isContentObjectStatus(update.status)) {
       const { data: contentObject, error: contentReadError } = await supabase
         .from("content_objects")
-        .select("id, status, published_at")
+        .select("id, slug, title, excerpt, body, featured_image_url, seo_meta_id, status, published_at")
         .eq("id", current.content_object_id)
         .single();
 
@@ -99,6 +100,18 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
           { error: `Linked article not found: ${contentReadError?.message || "not found"}` },
           { status: contentReadError ? 500 : 404 }
         );
+      }
+
+      if (update.status === "published") {
+        try {
+          await ensurePublicationHero({
+            supabase,
+            origin: request.nextUrl.origin,
+            article: contentObject,
+          });
+        } catch (error) {
+          return NextResponse.json({ error: publicationHeroFailureMessage(error) }, { status: 409 });
+        }
       }
 
       const contentUpdate: {

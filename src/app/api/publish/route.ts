@@ -1,12 +1,14 @@
 import { verifyPublicationImage } from "@/lib/media/publication";
+import { ensurePublicationHero, publicationHeroFailureMessage } from "@/lib/content/ensure-hero";
 /**
  * POST /api/publish — Publish a draft article
  *
  * Accepts { calendar_entry_id } and:
  * 1. Looks up the calendar entry to find the linked content_object_id
- * 2. Updates content_objects status to "published" + sets published_at
- * 3. Updates content_calendar status to "published"
- * 4. Returns the updated content object
+ * 2. Generates a hero when the draft has no valid one, and refuses to publish if that fails
+ * 3. Updates content_objects status to "published" + sets published_at
+ * 4. Updates content_calendar status to "published"
+ * 5. Returns the updated content object
  */
 
 import { NextRequest, NextResponse } from "next/server";
@@ -52,17 +54,19 @@ export async function POST(request: NextRequest) {
   }
 
   const { data: draft, error: draftError } = await supabase.from("content_objects")
-    .select("featured_image_url, seo_meta_id").eq("id", calendarEntry.content_object_id).single();
+    .select("id, slug, title, excerpt, body, featured_image_url, seo_meta_id")
+    .eq("id", calendarEntry.content_object_id).single();
   if (draftError || !draft) return NextResponse.json({ error: "Linked article not found" }, { status: 404 });
   try {
-    await verifyPublicationImage(supabase, draft.featured_image_url, request.nextUrl.origin);
-    if (draft.seo_meta_id) {
-      const { data: seo, error: seoError } = await supabase.from("seo_meta").select("og_image_url").eq("id", draft.seo_meta_id).single();
-      if (seoError) throw new Error("Could not verify the social-preview image");
-      if (seo?.og_image_url) await verifyPublicationImage(supabase, seo.og_image_url, request.nextUrl.origin);
-    }
+    const hero = await ensurePublicationHero({
+      supabase,
+      origin: request.nextUrl.origin,
+      article: draft,
+    });
+    await verifyPublicationImage(supabase, hero.featured_image_url, request.nextUrl.origin);
+    await verifyPublicationImage(supabase, hero.og_image_url, request.nextUrl.origin);
   } catch (error) {
-    return NextResponse.json({ error: error instanceof Error ? error.message : "Image validation failed" }, { status: 409 });
+    return NextResponse.json({ error: publicationHeroFailureMessage(error) }, { status: 409 });
   }
 
   // 2. Update the content object to published

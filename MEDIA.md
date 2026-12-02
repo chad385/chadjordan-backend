@@ -57,11 +57,16 @@ cannot prove visual quality. Object names include their content digest and get
 immutable cache headers. It does not fetch URLs or accept arbitrary R2 keys.
 
 Automatic article imagery uses the saved OpenAI key and this same upload path.
-Image-provider/storage failures preserve generated copy as a draft and return
-`image_status: failed`, `image_error`, and `publication_blocked: true`. Repair
-the existing draft using `/api/media/upload` and update its hero and SEO image;
-do not rewrite a paid article just to fix its image. Text-only mode skips the
-image-model call. A missing saved mode is a setup fault, not implied consent.
+Publishing generates a hero from the current title, excerpt, and body when the
+article has no valid public hero, uploads it, and sets both the featured image
+and the social-preview image. An existing valid hero is kept. If generation or
+upload fails, the article stays unpublished and the API returns 409.
+`article_image_mode` does not turn article heroes off: a missing row and a
+stored `text_only` value both still generate. Image-provider or storage
+failures while writing preserve the copy as a draft and return
+`image_status: failed`, `image_error`, and `publication_blocked: true`.
+`/api/media/upload` can still replace a hero. Do not rewrite a paid article
+just to fix its image.
 
 ## Existing Homes
 
@@ -71,7 +76,8 @@ inventory article hero, body image, SEO image and site asset references, and
 save a rollback mapping. Upload optimised copies through the supported media
 endpoint; update the existing records and site references only after verifying
 each new URL. Keep IDs/slugs/calendar links and old objects intact. Verify the
-public pages and social previews. The publication guard will require a legacy
-hero to be migrated before a draft can be newly published. Audit direct
+public pages and social previews. The publication guard requires a valid public
+hero. Publishing a draft whose hero is missing or still on a legacy address
+generates a new one and does not publish the old address. Audit direct
 frontend publishing routes as part of cutover; upgrading only this backend
 does not enforce policy in independently deployed frontend code.
