@@ -1,4 +1,5 @@
 import { verifyPublicationImage } from "@/lib/media/publication";
+import { ensurePublicationHero, publicationHeroFailureMessage } from "@/lib/content/ensure-hero";
 /**
  * GET  /api/articles — List all articles (content_objects)
  * POST /api/articles — Create an article draft (content_objects row)
@@ -81,10 +82,24 @@ export async function POST(request: NextRequest) {
 
   if (body.status === "published") {
     try {
-      await verifyPublicationImage(supabase, body.featured_image_url, request.nextUrl.origin);
-      if (body.seo?.og_image_url) await verifyPublicationImage(supabase, body.seo.og_image_url, request.nextUrl.origin);
+      const hero = await ensurePublicationHero({
+        supabase,
+        origin: request.nextUrl.origin,
+        article: {
+          slug: body.slug as string,
+          title: body.title as string,
+          excerpt: (body.excerpt as string | null | undefined) ?? null,
+          body: (body.body as string | null | undefined) ?? null,
+          featured_image_url: (body.featured_image_url as string | null | undefined) ?? null,
+          og_image_url: (body.seo?.og_image_url as string | null | undefined) ?? null,
+        },
+      });
+      body.featured_image_url = hero.featured_image_url;
+      body.seo = { ...(body.seo ?? {}), og_image_url: hero.og_image_url };
+      await verifyPublicationImage(supabase, hero.featured_image_url, request.nextUrl.origin);
+      await verifyPublicationImage(supabase, hero.og_image_url, request.nextUrl.origin);
     } catch (error) {
-      return NextResponse.json({ error: error instanceof Error ? error.message : "Image validation failed" }, { status: 409 });
+      return NextResponse.json({ error: publicationHeroFailureMessage(error) }, { status: 409 });
     }
   }
 

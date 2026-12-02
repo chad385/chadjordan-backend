@@ -14,28 +14,18 @@ import { NextRequest, NextResponse } from "next/server";
 import { authenticateSessionOrApiKey, unauthorizedResponse } from "@/lib/api/auth";
 import { createAdminClient } from "@/lib/supabase/server";
 import Anthropic from "@anthropic-ai/sdk";
-import OpenAI from "openai";
-import { mediaBase, mediaBucket, savePublicImage } from "@/lib/media/public-media";
+import { mediaBase, mediaBucket } from "@/lib/media/public-media";
 import { mediaEnvironment } from "@/lib/media/runtime";
 import { getCloudflareContext } from "@opennextjs/cloudflare";
 import { findContrasts, type ContrastHit } from "@/lib/content/contrast";
 import { editDraft, parseModelJson } from "@/lib/content/editor";
-import {
-  buildImagePrompt,
-  composeSubject,
-  describeOpenAIError,
-  htmlToText,
-  pickFraming,
-  pickImageSubject,
-  renderImage,
-} from "@/lib/content/image";
+import { ensurePublicationHero, PublicationImageError } from "@/lib/content/ensure-hero";
 import { BRAND_PROJECTION_KEYS } from "@/lib/brand/playbook-contract";
 
 
 const FRONTEND_URL =
   process.env.DIGITAL_HOME_URL || "http://localhost:3000";
 const API_KEY = process.env.API_SECRET_KEY || "";
-const OPENAI_IMAGE_MODEL = process.env.OPENAI_IMAGE_MODEL || "gpt-image-1";
 
 /**
  * Fetch from the Frontend Worker using the service binding (bypasses Workers-to-Workers routing issues).
@@ -61,11 +51,6 @@ interface BrandContext {
   ctaLinks: string;
   activeOffers: string;
   authorName: string;
-  imageStyle: string;
-  imageAvoid: string;
-  imageCompositions: string[];
-  imageOpener: string;
-  imageMode: "automatic" | "text_only";
 }
 
 async function loadBrandContext(): Promise<BrandContext> {
@@ -115,33 +100,7 @@ async function loadBrandContext(): Promise<BrandContext> {
   const authorRow = rows.find((r) => r.category === "identity" && r.key === "author");
   const authorName = authorRow?.content?.trim() || "Content Agent";
 
-  // Image Visual DNA — config-driven so every generated image inherits the
-  // brand's grade/palette/mood regardless of subject (category: "content").
-  //   image_style  → the style DNA, prepended to every image prompt
-  //   image_avoid  → the negative/avoid list, appended to every image prompt
-  // Set these per instance in brand_context; the template ships neutral defaults.
-  const imageRow = rows.find((r) => r.category === "content" && r.key === "image_style");
-  const imageStyle = imageRow?.content?.trim() || "";
-  const avoidRow = rows.find((r) => r.category === "content" && r.key === "image_avoid");
-  const imageAvoid = avoidRow?.content?.trim() || "";
-  //   image_compositions → one composition per line (a leading "- " is
-  //   optional), rotated per article so consecutive images differ
-  const compositionsRow = rows.find((r) => r.category === "content" && r.key === "image_compositions");
-  const imageCompositions = (compositionsRow?.content || "")
-    .split("\n")
-    .map((line) => line.replace(/^\s*[-*]\s*/, "").trim())
-    .filter((line) => line && !line.startsWith("#"));
-
-  //   image_opener → the words every image prompt starts with, completed by
-  //   the article's own subject (e.g. "Stills archive of a")
-  const openerRow = rows.find((r) => r.category === "content" && r.key === "image_opener");
-  const imageOpener = openerRow?.content?.trim() || "A photograph of";
-
-
-  const imageModeRow = rows.find((r) => r.category === "content" && r.key === "article_image_mode");
-  const imageMode = imageModeRow?.content?.trim() || "text_only";
-  if (imageMode !== "automatic" && imageMode !== "text_only") throw new Error("Article imagery preference must be automatic or text_only.");
-  return { fullContext, ctaLinks, activeOffers, authorName, imageStyle, imageAvoid, imageCompositions, imageOpener, imageMode };
+  return { fullContext, ctaLinks, activeOffers, authorName };
 }
 
 // ─── Fetch existing articles for internal linking ────────────────────────────
@@ -169,40 +128,6 @@ async function fetchPublishedSlugs(): Promise<
   } catch {
     return [];
   }
-}
-
-// ─── Hero image ──────────────────────────────────────────────────────────────
-
-const RECENT_SUBJECTS = 8;
-
-/** Subjects and framings of the most recent hero images (newest first), from the agent log. */
-async function recentImages(): Promise<{ subjects: string[]; framings: string[] }> {
-  const supabase = createAdminClient();
-  const { data } = await supabase
-    .from("agent_logs")
-    .select("output_data")
-    .in("action", ["write_article", "regenerate_hero"])
-    .order("created_at", { ascending: false })
-    .limit(40);
-  const subjects: string[] = [];
-  const framings: string[] = [];
-  for (const row of data || []) {
-    const image = (row.output_data as { image?: { subject?: string; framing?: string; error?: string | null } } | null)?.image;
-    if (!image?.subject || image.error || subjects.includes(image.subject)) continue;
-    subjects.push(image.subject);
-    if (image.framing) framings.push(image.framing);
-    if (subjects.length >= RECENT_SUBJECTS) break;
-  }
-  return { subjects, framings };
-}
-
-/**
- * Saves the hero to the public media bucket (2.9.0). The image is optimised to
- * WebP and named by its content digest, so no article can overwrite another's.
- */
-async function uploadHero(slug: string, image: ArrayBuffer, backendOrigin: string): Promise<string> {
-  const saved = await savePublicImage(mediaEnvironment(), image, slug, backendOrigin);
-  return saved.url;
 }
 
 // ─── Contrast check (code, not model) ────────────────────────────────────────
@@ -338,12 +263,11 @@ export async function POST(request: NextRequest) {
     ]);
 
 
-    if (brand.imageMode === "automatic") {
-      mediaBucket(mediaEnvironment());
-      mediaBase(mediaEnvironment(), request.nextUrl.origin);
-      if (!mediaEnvironment().IMAGES) throw new Error("Image optimisation is not configured");
-      if (!process.env.OPENAI_API_KEY) throw new Error("Automatic imagery needs the saved OpenAI key");
-    }
+    // Heroes are always generated. Check storage before spending on the article.
+    mediaBucket(mediaEnvironment());
+    mediaBase(mediaEnvironment(), request.nextUrl.origin);
+    if (!mediaEnvironment().IMAGES) throw new Error("Image optimisation is not configured");
+    if (!process.env.OPENAI_API_KEY) throw new Error("Automatic imagery needs the saved OpenAI key");
 
     const internalLinks = publishedArticles.length > 0
       ? `\n\nExisting articles for internal linking (use these exact paths — they are the canonical URLs):\n${publishedArticles
@@ -545,41 +469,37 @@ Return a JSON object with EXACTLY these fields:
     }
     // held/finalStatus are settled after the hero image: a failed image also holds the draft.
 
-    // 7. Generate hero image. A failure keeps the paid copy but holds it as a
-    // draft (2.9.0 publication guard). text_only mode skips the image call.
-    // Subject from the article, checked in code against recent images so the
-    // site's thumbnails don't all show the same scene.
+    // 7. Generate the hero. A missing preference and a leftover text_only value
+    // still generate. A failure keeps the paid copy but holds it as a draft.
     let heroImageUrl: string | null = null;
     let subject = "";
     let framing = "";
     let imageError: string | null = null;
-    let subjectPick: Awaited<ReturnType<typeof pickImageSubject>> | null = null;
-    if (brand.imageMode === "automatic") try {
-      const recent = await recentImages();
-      subjectPick = await pickImageSubject(anthropic, {
-        title: articleData.title,
-        excerpt: articleData.excerpt,
-        bodyText: htmlToText(articleData.body),
-        imageStyle: brand.imageStyle,
-        opener: brand.imageOpener,
-        recent: recent.subjects,
+    let subjectPick: PublicationImageError["subjectPick"] = null;
+    try {
+      const hero = await ensurePublicationHero({
+        supabase,
+        origin: request.nextUrl.origin,
+        article: {
+          slug: articleData.slug,
+          title: articleData.title,
+          excerpt: articleData.excerpt,
+          body: articleData.body,
+          keyword: entry.target_keyword,
+        },
       });
-      subject = composeSubject(
-        brand.imageOpener,
-        subjectPick.concept || `real, ordinary scene connected to "${entry.target_keyword || articleData.title}"`
-      );
-      framing = pickFraming(articleData.slug, brand.imageCompositions, recent.framings);
-      if (!process.env.OPENAI_API_KEY) throw new Error("OPENAI_API_KEY not set");
-      const image = await renderImage(
-        new OpenAI(),
-        OPENAI_IMAGE_MODEL,
-        buildImagePrompt({ subject, framing, imageStyle: brand.imageStyle, imageAvoid: brand.imageAvoid }),
-        "webp"
-      );
-      heroImageUrl = await uploadHero(articleData.slug, image, request.nextUrl.origin);
+      heroImageUrl = hero.featured_image_url;
+      subject = hero.subject;
+      framing = hero.framing;
+      subjectPick = hero.subjectPick;
     } catch (err) {
       console.error("Hero image generation failed:", err);
-      imageError = describeOpenAIError(err);
+      imageError = err instanceof Error ? err.message : "Hero image generation failed";
+      if (err instanceof PublicationImageError) {
+        subject = err.subject;
+        framing = err.framing;
+        subjectPick = err.subjectPick;
+      }
     }
     if (imageError) {
       holdReasons.push(`[HELD: hero image failed (${imageError}) — repair the image before publishing]`);
@@ -591,7 +511,7 @@ Return a JSON object with EXACTLY these fields:
       ? holdReasons.map((r, i) => (i === 0 ? r : r.replace(/^\[HELD: /, "["))).join("\n")
       : null;
     const imageReport = {
-      mode: brand.imageMode,
+      mode: "automatic" as const,
       subject,
       framing,
       error: imageError,
@@ -738,7 +658,7 @@ Return a JSON object with EXACTLY these fields:
         contrast: contrastReport,
       },
       image: imageReport,
-      image_status: imageError ? "failed" : brand.imageMode === "text_only" ? "text_only" : "ready",
+      image_status: imageError ? "failed" : "ready",
       image_error: imageError,
       publication_blocked: Boolean(imageError),
       content_object_id: articleResult?.id,
